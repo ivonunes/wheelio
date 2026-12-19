@@ -224,11 +224,12 @@ void BridgeServer::stop() {
 bool BridgeServer::reconnect_wheel() {
     std::lock_guard<std::mutex> wheel(wheel_mutex_);
     session_.close();
-    const bool opened = session_.open();
-    const std::optional<FoundWheel> found = session_.wheel();
+    session_.prepare();
+    const auto found = session_.open() ? session_.wheel() : std::nullopt;
+    const bool opened = found.has_value();
     std::lock_guard<std::mutex> lock(mutex_);
     status_.wheel_connected = opened;
-    status_.wheel_name = opened && found ? found->name : "No supported wheel detected";
+    status_.wheel_name = found ? found->name : "No supported wheel detected";
     return opened;
 }
 
@@ -279,15 +280,8 @@ void BridgeServer::keep_wheel_open(Clock::time_point now) {
     }
     next_look_ = now + kLookInterval;
 
-    if (session_.wheel()) {
-        // It was open and stopped answering: unplugged.
-        session_.close();
-        os_log(bridge_log(), "the wheel stopped answering");
-        std::lock_guard<std::mutex> lock(mutex_);
-        status_.wheel_connected = false;
-        status_.wheel_name = "Wheel disconnected";
-    }
-
+    // Reap a stopped playback thread before looking for another wheel.
+    session_.close();
     const std::optional<FoundWheel> found = session_.find_wheel();
     const bool first_look = !looked_;
     looked_ = true;
@@ -313,17 +307,18 @@ void BridgeServer::keep_wheel_open(Clock::time_point now) {
         }
     }
 
-    const bool opened = session_.open();
+    // The first candidate can fail to open and the session can choose another.
+    const auto opened = session_.open() ? session_.wheel() : std::nullopt;
     wheel_seen_at_.reset();
     smoothing_.reset();
     if (opened) {
-        os_log(bridge_log(), "opened %{public}s (%{public}s)", found->name.c_str(), found->family.c_str());
+        os_log(bridge_log(), "opened %{public}s (%{public}s)", opened->name.c_str(), opened->family.c_str());
     } else {
         os_log_error(bridge_log(), "couldn't open %{public}s; trying again", found->name.c_str());
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    status_.wheel_connected = opened;
-    status_.wheel_name = opened ? found->name : "Couldn't connect to " + found->name;
+    status_.wheel_connected = opened.has_value();
+    status_.wheel_name = opened ? opened->name : "Couldn't connect to " + found->name;
 }
 
 void BridgeServer::play(Clock::time_point now) {
@@ -385,7 +380,12 @@ void BridgeServer::tick() {
     last_tick_ = now;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    status_.wheel_connected = session_.is_open();
+    const bool connected = session_.is_open();
+    if (status_.wheel_connected && !connected) {
+        os_log(bridge_log(), "the wheel stopped answering");
+        status_.wheel_name = "Wheel disconnected";
+    }
+    status_.wheel_connected = connected;
     log_ffb_summary_locked(false);
 }
 
